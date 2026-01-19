@@ -80,7 +80,15 @@ async def process_receipt(request: ProcessReceiptRequest):
                     "role": "user",
                     "content": [
                         {"type": "input_text",
-                            "text": f"Todays date is {today_date} Extract the following fields from the receipt image: title (Like Grocery shopping, Car Petrol, Hangout with friends, etc.), amount, category ('like groceries', 'fuel', 'entertainment', etc.), type (expense/income), transaction_date (ISO 8601 with time format. If no date is found, use todays date, do not leave it empty), notes (dont leave it empty), receipt_url (always null), vendor, ocr_confidence (a confidence score based on your confidence of the extracted data, from 0-1). Return the data in JSON format."},
+                            "text": f'''Todays date is {today_date} Extract the following fields from the receipt image: title (Like Grocery shopping, Car Petrol, Hangout with friends, etc.), amount, category ('choose from: transport
+entertainment
+groceries
+food
+shopping
+bills
+health
+education
+other), type (expense/income), transaction_date (ISO 8601 with time format. If no date is found, use todays date, do not leave it empty), notes (dont leave it empty), receipt_url (always null), vendor, ocr_confidence (a confidence score based on your confidence of the extracted data, from 0-1). Return the data in JSON format.'''},
                         {
                             "type": "input_image",
                             "image_url": f"data:image/jpeg;base64,{request.receipt_base64}",
