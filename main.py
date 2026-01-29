@@ -128,6 +128,8 @@ class TopPicksRequest(BaseModel):
     transactions: List[Transaction] = Field(default_factory=list)
     budgets: List[Budget] = Field(default_factory=list)
     emergencyFund: EmergencyFund = Field(default_factory=EmergencyFund)
+    # If None, uses default candidate universe
+    stocks: Optional[List[str]] = None
 
 
 class TopPickItem(BaseModel):
@@ -594,13 +596,28 @@ def _build_savings_prompt(*, recent_tx: List[Dict[str, Union[str, float]]], budg
     )
 
 
-def _pick_top_stock_idea() -> InvestIdeaResponse:
-    """Return a single momentum-based stock idea (cached market data)."""
-    candidate_universe = [
-        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META",
-        "AVGO", "TSLA", "SPY", "QQQ", "AMD", "COST",
-        "NFLX", "UBER", "CRM", "ADBE"
+def _get_default_candidate_universe() -> List[str]:
+    """
+    Hardcoded list of major stocks across all sectors.
+    Includes large-cap companies from S&P 500, ETFs, and popular growth stocks.
+    """
+    return [
+        "AAPL", "MSFT", "NVDA", "GOOGL", "META", "TSLA", "AVGO", "AMD", "INTC", "QCOM",
+        "CRM", "ADBE", "CSCO", "ORCL", "IBM", "SAP", "INTU", "SNPS", "CDNS", "ASML",
+        "NFLX", "UBER", "PYPL", "DASH", "DDOG", "SNOW", "OKTA", "ZM", "CRWD", "NET",
+        "JPM", "BAC", "WFC", "GS", "MS", "BLK", "SCHW", "AXP", "V", "MA",
+        "BX", "KKR", "APO", "COIN", "CFG", "USB", "TFC", "KEY", "RF", "AMP",
+        "JNJ", "UNH", "PFE", "ABBV", "MRK", "LLY", "AZN", "AMGN", "GILD", "BIIB",
+        "WMT", "AMZN", "HD", "DIS", "MCD", "SBUX", "NKE", "KO", "PEP", "PG",
+        "XOM", "CVX", "MPC", "PSX", "COP", "SLB", "MOS", "CF", "CAT", "DE",
+        "BA", "GE", "RTX", "LMT", "NOC", "NEE", "DUK", "SO", "EXC", "AWK",
+        "SPY", "QQQ", "IWM", "VTI", "EEM", "VEA", "GLD", "TLT", "AGG", "BND"
     ]
+
+
+def _pick_top_stock_idea(stocks: Optional[List[str]] = None) -> InvestIdeaResponse:
+    """Return a single momentum-based stock idea (cached market data)."""
+    candidate_universe = stocks or _get_default_candidate_universe()
 
     rows = []
     for ticker in candidate_universe:
@@ -666,17 +683,8 @@ async def top_picks(request: TopPicksRequest):
         investable_total, investable_source = _compute_investable_amount(
             money_snapshot, request)
 
-        # 2) Simple candidate universe (includes 1 broad ETF for variety)
-        candidate_universe = [
-            "AAPL", "MSFT", "NVDA", "AMZN",
-            "GOOGL", "META", "AVGO", "TSLA",
-            "AMD", "COST", "SPY", "QQQ",
-            "NFLX", "UBER", "PYPL", "SQ",
-            "CRM", "ADBE", "INTC", "CSCO",
-            "IBM", "ORCL", "SAP", "ACN",
-            "MU", "ASML", "SMCI", "LRCX",
-            "EW", "JNJ", "PG", "KO"
-        ]
+        # 2) Use provided stocks or fall back to default candidate universe
+        candidate_universe = request.stocks or _get_default_candidate_universe()
 
         # 3) Fetch market signals
         rows = []
@@ -773,9 +781,18 @@ async def ai_save_money(request: SavingsTipRequest):
 
 
 @app.get("/api/ai/invest-idea", response_model=InvestIdeaResponse)
-async def ai_invest_idea():
+async def ai_invest_idea(stocks: Optional[str] = None):
+    """
+    Get top stock idea.
+    Query param 'stocks' (comma-separated) to override default universe.
+    Example: /api/ai/invest-idea?stocks=AAPL,GOOGL,TSLA
+    """
     try:
-        return _pick_top_stock_idea()
+        stock_list = None
+        if stocks:
+            stock_list = [s.strip().upper()
+                          for s in stocks.split(",") if s.strip()]
+        return _pick_top_stock_idea(stocks=stock_list)
     except HTTPException:
         raise
     except Exception as e:
