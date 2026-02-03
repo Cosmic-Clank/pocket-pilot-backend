@@ -125,9 +125,7 @@ class EmergencyFund(BaseModel):
 
 
 class TopPicksRequest(BaseModel):
-    transactions: List[Transaction] = Field(default_factory=list)
-    budgets: List[Budget] = Field(default_factory=list)
-    emergencyFund: EmergencyFund = Field(default_factory=EmergencyFund)
+    monthly_balance_after_budget: float
     # If None, uses default candidate universe
     stocks: Optional[List[str]] = None
 
@@ -277,7 +275,7 @@ Return the data in JSON format.""",
 
 
 def _format_currency(value: float) -> str:
-    return f"${value:,.2f}" if value >= 100 else f"${value:,.0f}"
+    return f"AED {value:,.2f}" if value >= 100 else f"AED {value:,.0f}"
 
 
 def _safe_pct_change(new: float, old: float) -> float:
@@ -310,61 +308,13 @@ def _parse_iso_date(dt_str: Optional[str]) -> Optional[datetime.datetime]:
         return None
 
 
-def _monthly_money_snapshot(payload: TopPicksRequest, now: datetime.datetime) -> Dict[str, float]:
-    """
-    Lightweight 'this month' snapshot for app-friendly reasoning.
-    If transaction_date is missing/invalid, we treat it as in-month
-    (keeps student demos usable).
-    """
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-    income = 0.0
-    expenses = 0.0
-
-    for t in payload.transactions:
-        dt = _parse_iso_date(t.transaction_date)
-
-        in_month = True
-        if dt is not None:
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UAE_TZ)
-            in_month = month_start <= dt <= now
-
-        if not in_month:
-            continue
-
-        if t.type.lower() == "income":
-            income += float(t.amount)
-        elif t.type.lower() == "expense":
-            expenses += float(t.amount)
-
-    budgets = sum(float(b.amount) for b in payload.budgets)
-
-    net_cashflow = income - expenses
-    planned_leftover = net_cashflow - budgets
-
-    return {
-        "income": income,
-        "expenses": expenses,
-        "budgets": budgets,
-        "net_cashflow": net_cashflow,
-        "planned_leftover": planned_leftover,
-    }
-
-
-def _compute_investable_amount(snapshot: Dict[str, float], payload: TopPicksRequest) -> Tuple[float, str]:
+def _compute_investable_amount(monthly_balance_after_budget: float) -> Tuple[float, str]:
     """
     Returns (investable_amount, source_label)
     Source label is used to keep the 'why' explanation honest and concise.
     """
-    planned_leftover = snapshot["planned_leftover"]
-
-    if planned_leftover > 0:
-        return (planned_leftover, "leftover after budgets")
-
-    fallback = float(payload.emergencyFund.autoInvest or 0)
-    if fallback > 0:
-        return (fallback, "auto-invest fallback")
+    if monthly_balance_after_budget > 0:
+        return (monthly_balance_after_budget, "leftover after budgets")
 
     return (250.0, "demo default")
 
@@ -399,7 +349,51 @@ def _fetch_market_history(ticker: str):
     return tk, closes
 
 
-def _compute_market_signals(closes: List[float]) -> Dict[str, float]:
+def _get_ticker_currency(tk: yf.Ticker, ticker: str) -> Optional[str]:
+    try:
+        fast_info = getattr(tk, "fast_info", None) or {}
+        currency = fast_info.get("currency")
+        if currency:
+            return currency
+    except Exception:
+        pass
+
+    try:
+        info = tk.info or {}
+        return info.get("currency")
+    except Exception:
+        return None
+
+
+def _fetch_fx_rate_to_aed(currency: Optional[str]) -> float:
+    if not currency:
+        return 1.0
+
+    currency = currency.upper()
+    if currency == "AED":
+        return 1.0
+
+    # yfinance FX ticker for currency->AED is typically like "USDAED=X"
+    cache_key = f"FX-{currency}-AED"
+    cached = stock_cache.get(cache_key)
+    if cached is not None:
+        return cached["rate"]
+
+    pair = f"{currency}AED=X"
+    try:
+        fx = yf.Ticker(pair)
+        hist = fx.history(period="5d", interval="1d")
+        if hist.empty:
+            raise ValueError(f"No FX data for {pair}")
+        rate = float(hist["Close"].dropna().iloc[-1])
+        stock_cache.set(cache_key, {"rate": rate})
+        return rate
+    except Exception as e:
+        print(f"FX rate lookup failed for {currency}->AED: {e}")
+        return 1.0
+
+
+def _compute_market_signals(closes: List[float]) -> Dict[str, Any]:
     """
     Student-project signal:
     - 7d and 30d momentum (%)
@@ -464,28 +458,20 @@ def _normalize_scores(raw_values: List[float]) -> List[float]:
 
 def _build_why_message(
     *,
-    snapshot: Dict[str, float],
     investable_total: float,
     investable_source: str,
     allocation_amount: float,
-    market: Dict[str, float],
+    market: Dict[str, Any],
     score_0_100: float,
 ) -> str:
     """
     App-friendly, professional, concise reasoning (shown in UI).
     """
-    planned_leftover = snapshot["planned_leftover"]
-
     # 1) Money-fit line (personalized)
     if investable_source == "leftover after budgets":
         money_line = (
             f"Budget fit: allocating {_format_currency(allocation_amount)} from your monthly leftover "
-            f"({_format_currency(planned_leftover)} after budgets)."
-        )
-    elif investable_source == "auto-invest fallback":
-        money_line = (
-            f"Budget fit: allocating {_format_currency(allocation_amount)} from your auto-invest amount "
-            f"({_format_currency(investable_total)})."
+            f"({_format_currency(investable_total)} after budgets)."
         )
     else:
         money_line = f"Budget fit: allocating {_format_currency(allocation_amount)} (demo allocation)."
@@ -506,22 +492,21 @@ def _build_pick_item(
     *,
     ticker: str,
     company: str,
-    market: Dict[str, float],
+    market: Dict[str, Any],
     score_0_100: float,
     allocation_amount: float,
-    snapshot: Dict[str, float],
     investable_total: float,
     investable_source: str,
 ) -> TopPickItem:
     badge, badge_color = _compute_badge(score_0_100)
 
-    price = market["price"]
-    shares = 0.0 if price <= 0 else max(0.0, allocation_amount / price)
+    fx_rate = float(market.get("fx_rate_to_aed") or 1.0)
+    price_aed = market["price"] * fx_rate
+    shares = 0.0 if price_aed <= 0 else max(0.0, allocation_amount / price_aed)
 
     change_color = "#10B981" if market["day_change_pct"] >= 0 else "#EF4444"
 
     why = _build_why_message(
-        snapshot=snapshot,
         investable_total=investable_total,
         investable_source=investable_source,
         allocation_amount=allocation_amount,
@@ -533,7 +518,7 @@ def _build_pick_item(
         id=ticker.lower(),
         symbol=ticker,
         company=company,
-        price=_format_currency(price),
+        price=_format_currency(price_aed),
         changePct=f"{market['day_change_pct']:+.2f}%",
         changeColor=change_color,
         badge=badge,
@@ -591,8 +576,9 @@ def _build_savings_prompt(*, recent_tx: List[Dict[str, Union[str, float]]], budg
         "\nRules:"
         "\n- Focus on one impactful action the user can take this month."
         "\n- Be concrete with numbers if possible."
-        "\n- If data is sparse, give a general but specific tip (e.g., set a $ amount cap for a category)."
+        "\n- If data is sparse, give a general but specific tip (e.g., set an AED amount cap for a category)."
         "\n- Keep action_items to 2-3 bullet-ready strings."
+        "\n- The currency of money should be in AED"
     )
 
 
@@ -625,6 +611,10 @@ def _pick_top_stock_idea(stocks: Optional[List[str]] = None) -> InvestIdeaRespon
             tk, closes = _fetch_market_history(ticker)
             market = _compute_market_signals(closes)
             company = _get_company_name(tk, ticker)
+            currency = _get_ticker_currency(tk, ticker)
+            fx_rate = _fetch_fx_rate_to_aed(currency)
+            market["currency"] = currency or ""
+            market["fx_rate_to_aed"] = fx_rate
 
             rows.append(
                 {
@@ -652,6 +642,8 @@ def _pick_top_stock_idea(stocks: Optional[List[str]] = None) -> InvestIdeaRespon
 
     badge, badge_color = _compute_badge(winner["score_0_100"])
     market = winner["market"]
+    fx_rate = float(market.get("fx_rate_to_aed") or 1.0)
+    price_aed = market["price"] * fx_rate
 
     thesis = (
         f"Momentum snapshot: 30d {market['thirty_day_pct']:+.1f}%, "
@@ -662,7 +654,7 @@ def _pick_top_stock_idea(stocks: Optional[List[str]] = None) -> InvestIdeaRespon
     return InvestIdeaResponse(
         symbol=winner["ticker"],
         company=winner["company"],
-        price=round(market["price"], 2),
+        price=round(price_aed, 2),
         changePct=round(market["day_change_pct"], 2),
         thesis=thesis,
         badge=badge,
@@ -676,12 +668,10 @@ def _pick_top_stock_idea(stocks: Optional[List[str]] = None) -> InvestIdeaRespon
 @app.post("/api/top-picks", response_model=TopPicksResponse)
 async def top_picks(request: TopPicksRequest):
     try:
-        now = datetime.datetime.now(UAE_TZ)
-
-        # 1) User snapshot for personalized (but concise) reasoning
-        money_snapshot = _monthly_money_snapshot(request, now)
+        print("Generating top picks for request:", request)
+        # 1) Use monthly balance after budgets sent from the app
         investable_total, investable_source = _compute_investable_amount(
-            money_snapshot, request)
+            float(request.monthly_balance_after_budget))
 
         # 2) Use provided stocks or fall back to default candidate universe
         candidate_universe = request.stocks or _get_default_candidate_universe()
@@ -693,6 +683,10 @@ async def top_picks(request: TopPicksRequest):
                 tk, closes = _fetch_market_history(ticker)
                 market = _compute_market_signals(closes)
                 company = _get_company_name(tk, ticker)
+                currency = _get_ticker_currency(tk, ticker)
+                fx_rate = _fetch_fx_rate_to_aed(currency)
+                market["currency"] = currency or ""
+                market["fx_rate_to_aed"] = fx_rate
 
                 rows.append(
                     {
@@ -716,12 +710,12 @@ async def top_picks(request: TopPicksRequest):
         for r, s in zip(rows, norm_scores):
             r["score_0_100"] = _clamp(float(s), 0.0, 100.0)
 
-        # 5) Pick top 3
+        # 5) Pick top 5
         rows.sort(key=lambda r: r["score_0_100"], reverse=True)
-        top = rows[:3]
+        top = rows[:5]
 
         # 6) Allocate investable across picks (mentor-friendly + logical)
-        weights = [0.50, 0.30, 0.20]
+        weights = [0.30, 0.25, 0.20, 0.15, 0.10]
         allocations = [investable_total * w for w in weights[: len(top)]]
 
         picks = []
@@ -733,7 +727,6 @@ async def top_picks(request: TopPicksRequest):
                     market=r["market"],
                     score_0_100=r["score_0_100"],
                     allocation_amount=alloc,
-                    snapshot=money_snapshot,
                     investable_total=investable_total,
                     investable_source=investable_source,
                 )
