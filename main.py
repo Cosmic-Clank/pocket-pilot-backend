@@ -1,7 +1,6 @@
 import datetime
 import json
 import statistics
-import time
 from typing import List, Optional, Union, Tuple, Dict, Any
 
 from fastapi import FastAPI, HTTPException
@@ -12,60 +11,6 @@ from openai import OpenAI
 import yfinance as yf
 
 load_dotenv()
-
-# -------------------- Cache System --------------------
-
-
-class StockDataCache:
-    """
-    Simple in-memory cache with TTL for stock market data.
-    Reduces yfinance API calls and improves response times.
-    """
-
-    def __init__(self, ttl_seconds: int = 300):
-        self._cache: Dict[str, Dict[str, Any]] = {}
-        self._ttl = ttl_seconds
-
-    def get(self, key: str) -> Optional[Any]:
-        """Get cached data if it exists and hasn't expired."""
-        if key not in self._cache:
-            return None
-
-        entry = self._cache[key]
-        if time.time() - entry["timestamp"] > self._ttl:
-            # Expired - remove it
-            del self._cache[key]
-            return None
-
-        return entry["data"]
-
-    def set(self, key: str, data: Any) -> None:
-        """Store data in cache with current timestamp."""
-        self._cache[key] = {
-            "data": data,
-            "timestamp": time.time()
-        }
-
-    def clear(self) -> None:
-        """Clear all cached data."""
-        self._cache.clear()
-
-    def get_stats(self) -> Dict[str, Any]:
-        """Get cache statistics for monitoring."""
-        now = time.time()
-        valid_entries = sum(1 for entry in self._cache.values()
-                            if now - entry["timestamp"] <= self._ttl)
-
-        return {
-            "total_entries": len(self._cache),
-            "valid_entries": valid_entries,
-            "expired_entries": len(self._cache) - valid_entries,
-            "ttl_seconds": self._ttl
-        }
-
-
-# Initialize cache with 5-minute TTL (good balance for stock data)
-stock_cache = StockDataCache(ttl_seconds=300)
 
 # -------------------- App Setup --------------------
 
@@ -210,8 +155,6 @@ async def root():
             "batch_prices": "/api/stock/batch-prices",
             "ai_save_money": "/api/ai/save-money",
             "ai_invest_idea": "/api/ai/invest-idea",
-            "cache_stats": "/api/cache/stats",
-            "cache_clear": "/api/cache/clear",
         },
     }
 
@@ -320,18 +263,7 @@ def _compute_investable_amount(monthly_balance_after_budget: float) -> Tuple[flo
 
 
 def _fetch_market_history(ticker: str):
-    """
-    Fetch market history for a ticker with caching.
-    Cache key: ticker-90d-1d (ticker-period-interval)
-    """
-    cache_key = f"{ticker}-90d-1d"
-
-    # Try to get from cache first
-    cached_data = stock_cache.get(cache_key)
-    if cached_data is not None:
-        return cached_data["ticker_obj"], cached_data["closes"]
-
-    # Cache miss - fetch from yfinance
+    """Fetch market history for a ticker."""
     tk = yf.Ticker(ticker)
     hist = tk.history(period="90d", interval="1d")
     if hist.empty or len(hist) < 20:
@@ -339,12 +271,6 @@ def _fetch_market_history(ticker: str):
     closes = hist["Close"].dropna().tolist()
     if len(closes) < 20:
         raise ValueError(f"Insufficient close data for {ticker}")
-
-    # Store in cache
-    stock_cache.set(cache_key, {
-        "ticker_obj": tk,
-        "closes": closes
-    })
 
     return tk, closes
 
@@ -373,12 +299,6 @@ def _fetch_fx_rate_to_aed(currency: Optional[str]) -> float:
     if currency == "AED":
         return 1.0
 
-    # yfinance FX ticker for currency->AED is typically like "USDAED=X"
-    cache_key = f"FX-{currency}-AED"
-    cached = stock_cache.get(cache_key)
-    if cached is not None:
-        return cached["rate"]
-
     pair = f"{currency}AED=X"
     try:
         fx = yf.Ticker(pair)
@@ -386,7 +306,6 @@ def _fetch_fx_rate_to_aed(currency: Optional[str]) -> float:
         if hist.empty:
             raise ValueError(f"No FX data for {pair}")
         rate = float(hist["Close"].dropna().iloc[-1])
-        stock_cache.set(cache_key, {"rate": rate})
         return rate
     except Exception as e:
         print(f"FX rate lookup failed for {currency}->AED: {e}")
@@ -792,28 +711,6 @@ async def ai_invest_idea(stocks: Optional[str] = None):
         print(f"AI invest idea error: {e}")
         raise HTTPException(
             status_code=500, detail="Failed to generate invest idea")
-
-
-# -------------------- Cache Management Endpoints --------------------
-
-
-@app.get("/api/cache/stats")
-async def cache_stats():
-    """
-    Get cache statistics for monitoring performance.
-    Shows total entries, valid entries, and cache hit efficiency.
-    """
-    return stock_cache.get_stats()
-
-
-@app.post("/api/cache/clear")
-async def cache_clear():
-    """
-    Clear all cached stock data.
-    Useful for forcing fresh data or after market events.
-    """
-    stock_cache.clear()
-    return {"status": "success", "message": "Cache cleared successfully"}
 
 
 # -------------------- Batch Prices Endpoint --------------------
