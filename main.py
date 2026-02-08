@@ -728,6 +728,7 @@ async def batch_prices(request: BatchPricesRequest):
     """
     Fetch current price and daily change for multiple stock symbols.
     Returns a dict mapping symbol -> {price, change, changePercent}
+    All prices are converted to AED.
     """
     try:
         result = {}
@@ -736,6 +737,7 @@ async def batch_prices(request: BatchPricesRequest):
             try:
                 tk, closes = _fetch_market_history(symbol)
                 if len(closes) < 2:
+                    print(f"Warning: {symbol} has insufficient close data")
                     continue
 
                 current_price = closes[-1]
@@ -744,14 +746,28 @@ async def batch_prices(request: BatchPricesRequest):
                 change_pct = (change / prev_price *
                               100) if prev_price != 0 else 0.0
 
+                # Convert to AED using FX rate
+                currency = _get_ticker_currency(tk, symbol)
+                fx_rate = _fetch_fx_rate_to_aed(currency)
+                price_aed = current_price * fx_rate
+                change_aed = change * fx_rate
+
+                print(
+                    f"Batch price {symbol}: {current_price} {currency or 'USD'} -> {price_aed} AED (fx: {fx_rate})")
+
                 result[symbol] = StockPriceData(
-                    price=round(current_price, 2),
-                    change=round(change, 2),
+                    price=round(price_aed, 2),
+                    change=round(change_aed, 2),
                     changePercent=round(change_pct, 2),
                 ).model_dump()
 
             except Exception as e:
                 print(f"Error fetching {symbol}: {e}")
+                result[symbol] = StockPriceData(
+                    price=0.0,
+                    change=0.0,
+                    changePercent=0.0,
+                ).model_dump()
                 continue
 
         return result
