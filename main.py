@@ -2,6 +2,9 @@ import asyncio
 import datetime
 import json
 import statistics
+import smtplib
+import os
+from email.message import EmailMessage
 from typing import List, Optional, Union, Tuple, Dict, Any
 
 from fastapi import FastAPI, HTTPException
@@ -12,6 +15,10 @@ from openai import OpenAI
 import yfinance as yf
 
 load_dotenv()
+
+# Load email credentials from .env
+EMAIL_SENDER = "pocketpilot8@gmail.com"
+EMAIL_PASSWORD = os.getenv("GOOGLE_APP_PASSWORD")
 
 # -------------------- App Setup --------------------
 
@@ -30,6 +37,19 @@ UAE_TZ = datetime.timezone(datetime.timedelta(hours=4))
 
 # FX rate cache: currency -> rate (AED)
 FX_RATE_CACHE: Dict[str, float] = {}
+
+# -------------------- OTP Models --------------------
+
+
+class SendOTPRequest(BaseModel):
+    otp: str = Field(..., min_length=6, max_length=6, pattern="^[0-9]{6}$")
+    email: str
+
+
+class SendOTPResponse(BaseModel):
+    success: bool
+    message: str
+
 
 # -------------------- Receipt Models --------------------
 
@@ -154,6 +174,7 @@ async def root():
         "version": "1.0.0",
         "endpoints": {
             "health": "/health",
+            "send_otp": "/api/sendotp",
             "process_receipt": "/api/process-receipt",
             "top_picks": "/api/top-picks",
             "batch_prices": "/api/stock/batch-prices",
@@ -161,6 +182,159 @@ async def root():
             "ai_invest_idea": "/api/ai/invest-idea",
         },
     }
+
+
+# -------------------- OTP Endpoint --------------------
+
+
+@app.post("/api/sendotp", response_model=SendOTPResponse)
+async def send_otp(request: SendOTPRequest):
+    """
+    Send a 6-digit OTP code to the provided email address via Gmail SMTP.
+    """
+    try:
+        if not EMAIL_PASSWORD:
+            raise HTTPException(
+                status_code=500,
+                detail="Email configuration is missing. Please set EMAIL_PASSWORD in .env"
+            )
+
+        # Create email message
+        msg = EmailMessage()
+        msg["Subject"] = "Your Pocket Pilot Login Code"
+        msg["From"] = EMAIL_SENDER
+        msg["To"] = request.email
+
+        # Plain text fallback
+        plain_text = f"""Hello,
+
+Your Pocket Pilot login verification code is:
+
+{request.otp}
+
+This code will expire in 10 minutes.
+
+If you didn't request this code, please ignore this email.
+
+Best regards,
+Pocket Pilot Team
+"""
+        msg.set_content(plain_text)
+
+        # Beautiful HTML email body
+        html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Your Pocket Pilot Login Code</title>
+</head>
+<body style="margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background-color: #F3F4F6;">
+    <table role="presentation" style="width: 100%; border-collapse: collapse;">
+        <tr>
+            <td style="padding: 40px 20px;">
+                <table role="presentation" style="max-width: 600px; margin: 0 auto; background-color: #FFFFFF; border-radius: 16px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1); overflow: hidden;">
+                    <!-- Header -->
+                    <tr>
+                        <td style="background: linear-gradient(135deg, #155DFC 0%, #0D47C7 100%); padding: 40px 40px 30px; text-align: center;">
+                            <h1 style="margin: 0; color: #FFFFFF; font-size: 28px; font-weight: 700; letter-spacing: -0.5px;">
+                                🛡️ Pocket Pilot
+                            </h1>
+                            <p style="margin: 8px 0 0; color: #E0EAFF; font-size: 14px; font-weight: 500;">
+                                Your Financial Co-Pilot
+                            </p>
+                        </td>
+                    </tr>
+                    
+                    <!-- Content -->
+                    <tr>
+                        <td style="padding: 40px;">
+                            <h2 style="margin: 0 0 16px; color: #111827; font-size: 24px; font-weight: 600;">
+                                Verify Your Login
+                            </h2>
+                            <p style="margin: 0 0 32px; color: #6B7280; font-size: 16px; line-height: 1.6;">
+                                Enter this verification code to complete your sign-in:
+                            </p>
+                            
+                            <!-- OTP Box -->
+                            <div style="background: linear-gradient(135deg, #EFF5FF 0%, #E0EAFF 100%); border: 2px solid #155DFC; border-radius: 12px; padding: 24px; text-align: center; margin: 0 0 32px;">
+                                <div style="font-size: 42px; font-weight: 700; letter-spacing: 8px; color: #155DFC; font-family: 'Courier New', monospace;">
+                                    {request.otp}
+                                </div>
+                            </div>
+                            
+                            <!-- Info Box -->
+                            <div style="background-color: #FEF3C7; border-left: 4px solid #F59E0B; padding: 16px 20px; border-radius: 8px; margin: 0 0 32px;">
+                                <p style="margin: 0; color: #92400E; font-size: 14px; line-height: 1.5;">
+                                    ⏱️ <strong>Expires in 10 minutes</strong><br>
+                                    For your security, this code will expire soon.
+                                </p>
+                            </div>
+                            
+                            <p style="margin: 0 0 16px; color: #6B7280; font-size: 14px; line-height: 1.6;">
+                                If you didn't request this code, you can safely ignore this email. Your account remains secure.
+                            </p>
+                            
+                            <p style="margin: 0; color: #6B7280; font-size: 14px; line-height: 1.6;">
+                                Questions? We're here to help at 
+                                <a href="mailto:pocketpilot8@gmail.com" style="color: #155DFC; text-decoration: none; font-weight: 500;">pocketpilot8@gmail.com</a>
+                            </p>
+                        </td>
+                    </tr>
+                    
+                    <!-- Footer -->
+                    <tr>
+                        <td style="background-color: #F9FAFB; padding: 30px 40px; text-align: center; border-top: 1px solid #E5E7EB;">
+                            <p style="margin: 0 0 8px; color: #111827; font-size: 14px; font-weight: 600;">
+                                Pocket Pilot
+                            </p>
+                            <p style="margin: 0; color: #9CA3AF; font-size: 12px; line-height: 1.5;">
+                                Your trusted financial companion<br>
+                                © 2026 Pocket Pilot. All rights reserved.
+                            </p>
+                        </td>
+                    </tr>
+                </table>
+                
+                <!-- Bottom spacing -->
+                <table role="presentation" style="max-width: 600px; margin: 20px auto 0;">
+                    <tr>
+                        <td style="text-align: center; padding: 0 20px;">
+                            <p style="margin: 0; color: #9CA3AF; font-size: 12px; line-height: 1.5;">
+                                This is an automated message, please do not reply to this email.
+                            </p>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>"""
+        msg.add_alternative(html_body, subtype='html')
+
+        # Send email via Gmail SMTP
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+            smtp.login(EMAIL_SENDER, EMAIL_PASSWORD)
+            smtp.send_message(msg)
+
+        return SendOTPResponse(
+            success=True,
+            message=f"OTP sent successfully to {request.email}"
+        )
+
+    except smtplib.SMTPException as e:
+        print(f"SMTP error sending OTP: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to send email: {str(e)}"
+        )
+    except Exception as e:
+        print(f"Error sending OTP: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error sending OTP: {str(e)}"
+        )
 
 
 # -------------------- Receipt Endpoint --------------------
